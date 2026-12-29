@@ -1,46 +1,44 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
+import { useToast } from '@/composables/useToast'
 import { invoke } from '@/utils/ipc'
 import { useI18n } from '@/composables/useI18n'
 
 const { t } = useI18n()
 
-const state = ref({
-  visible: false,
-  requestId: '',
-  host: '',
-  fingerprint: '',
-  isKeyChanged: false,
-})
+const prompts = ref([])
+const state = computed(() => prompts.value[0])
+const responding = ref(false)
 
 function show(data) {
-  state.value = { visible: true, ...data }
+  prompts.value.push(data)
 }
 
-function dismiss() {
-  state.value.visible = false
+function dismiss(sessionId) {
+  prompts.value = prompts.value.filter(item => item.sessionId !== sessionId)
 }
 
 async function respond(accepted, remember) {
+  if (responding.value || !state.value) return
+  const { requestId, sessionId } = state.value
+  responding.value = true
   try {
-    await invoke('confirm_host_key', {
-      requestId: state.value.requestId,
-      accepted,
-      remember,
-    })
-  } catch {
-    // If the verification request is already gone, ignore
+    await invoke('confirm_host_key', { requestId, accepted, remember })
+  } catch (error) {
+    useToast().error(String(error))
+  } finally {
+    dismiss(sessionId)
+    responding.value = false
   }
-  dismiss()
 }
 
-defineExpose({ show })
+defineExpose({ show, dismiss })
 </script>
 
 <template>
   <Teleport to="body">
     <div
-      v-if="state.visible"
+      v-if="state" role="dialog" aria-modal="true" :key="state.requestId"
       class="fixed inset-0 z-[80] flex items-center justify-center"
       @click.self="respond(false, false)"
     >
@@ -90,7 +88,7 @@ defineExpose({ show })
         <div class="px-5 py-4 space-y-4">
           <p
             class="text-[13px] leading-relaxed text-[var(--color-text-secondary)]"
-            v-html="
+            v-text="
               state.isKeyChanged
                 ? t('hostKey.changed', { host: state.host })
                 : t('hostKey.unknown', { host: state.host })

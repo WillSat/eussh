@@ -1,3 +1,4 @@
+import { metricsCommand, parseMetrics } from '@/utils/serverMetrics'
 import { ref, watch, onBeforeUnmount } from 'vue'
 import { invoke } from '@/utils/ipc'
 import { useSettingsStore } from '@/stores/useSettingsStore'
@@ -17,18 +18,6 @@ async function safeExec(sessionId, command, timeoutMs = 6000) {
   try { return await execWithTimeout(sessionId, command, timeoutMs) } catch { return null }
 }
 
-function parseNum(raw) {
-  if (raw == null || raw === '') return null
-  const n = parseInt(raw.toString().trim(), 10)
-  return Number.isFinite(n) ? n : null
-}
-
-function parseFloatNum(raw) {
-  if (raw == null || raw === '') return null
-  const n = parseFloat(raw.toString().trim())
-  return Number.isFinite(n) ? n : null
-}
-
 /**
  * fetchDynamic() — polled on interval: CPU / memory / disk / swap
  * fetchStatic()  — fired once:       hostname, OS, kernel, uptime, timezone, all IPs, geo
@@ -41,7 +30,7 @@ export function useServerData(sessionIdRef) {
   const kernelVer = ref(null)
   const uptime    = ref(null)
   const timezone  = ref(null)
-  const loadAvg   = ref(null)
+  let previousCpu
   const cpuCores  = ref(null)
   const cpuPercent = ref(null)
 
@@ -64,7 +53,6 @@ export function useServerData(sessionIdRef) {
   const portLoading = ref(false)
   const portError   = ref(null)
 
-  const loading       = ref(false)
   const staticLoading = ref(false)
   const firstLoadDone = ref(false)
 
@@ -78,7 +66,7 @@ export function useServerData(sessionIdRef) {
   const dataStale = ref(false)  // true when a command failed ≥2 consecutive times
   // Per-command consecutive failure counters
   const cmdFails = {
-    loadavg: 0, nproc: 0, df: 0, mem: 0, swap: 0,
+    cpu: 0, cores: 0, disk: 0, mem: 0, swap: 0,
     hostname: 0, os: 0, ips: 0, kernel: 0, uptime: 0, tz: 0,
   }
 
@@ -113,10 +101,10 @@ export function useServerData(sessionIdRef) {
     const publicIp = ips.find(ip => ip.includes('.') && !ip.includes(':') && !isPrivateIpv4(ip))
     if (!publicIp) return
     try {
-      const res = await fetch(`http://ip-api.com/json/${publicIp}?fields=country,city,lat,lon`)
+      const res = await fetch(`https://ip-api.com/json/${publicIp}?fields=country,city,lat,lon`)
       if (!res.ok) return
       const g = await res.json()
-      if (g.lat != null && g.lon != null) {
+      if (!disposed && settings.showGeoLookup && g.lat != null && g.lon != null) {
         geoLocation.value = { lat: Number(g.lat), lng: Number(g.lon), label: [g.city, g.country].filter(Boolean).join(', ') }
         // Update cache so geo persists across reconnects
         if (staticCache) staticCache.geoLocation = geoLocation.value
@@ -125,99 +113,33 @@ export function useServerData(sessionIdRef) {
   }
 
   // ── fetchDynamic ─────────────────────────────────────────────────
-  // 5 commands: loadavg, nproc, df, mem, swap. top -bn1 and /proc/meminfo are conditional fallbacks.
   async function fetchDynamic() {
-    if (disposed || inflightDynamic) return
-    const sid = sessionIdRef?.value
-    if (!sid) return
+    const sid = sessionIdRef.value
+    if (disposed || inflightDynamic || !sid) return
     inflightDynamic = true
-    const t0 = performance.now()
-    const sidTag = sid.slice(0, 8)
     try {
-      loading.value = true
-
-      const cmdNames = ['loadavg', 'nproc', 'df', 'mem', 'swap']
-      const t1 = performance.now()
-      const settled = await Promise.allSettled([
-        safeExec(sid, "cat /proc/loadavg 2>/dev/null | awk '{print $1,$2,$3}'"),                                     // 0
-        safeExec(sid, 'nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1'),                               // 1
-        safeExec(sid, "df -h / 2>/dev/null | awk 'NR==2{print $2,$3,$5}'"),                                          // 2
-        safeExec(sid, "free -m 2>/dev/null | awk '/^Mem:/{printf \"%.0f %.0f\", $3, $2}'"),                           // 3 mem
-        safeExec(sid, "free -m 2>/dev/null | awk '/^Swap:/{printf \"%.0f %.0f\", $3, $2}'"),                          // 4 swap
-      ])
-      const elapsed = Math.round(performance.now() - t1)
-
-      if (disposed) return
-      const v = settled.map(r => (r.status === 'fulfilled' ? r.value : null))
-
-      // Log each command result
-      settled.forEach((r, i) => {
-        const ok = r.status === 'fulfilled' && r.value !== null
-        if (ok) markOk(cmdNames[i]); else markFail(cmdNames[i])
-        log.debug(`[${sidTag}] ${cmdNames[i]}: ${ok ? 'OK' : 'FAIL'}`, ok ? undefined : { status: r.status })
-      })
-
-      if (v[0]) loadAvg.value = v[0]
-      if (v[1]) cpuCores.value = v[1]
-
-      // Disk
-      if (v[2]) {
-        const p = v[2].split(/\s+/)
-        if (p.length >= 2) { diskTotal.value = p[0] || null; diskUsed.value = p[1] || null; diskPercent.value = p[2] ? parseInt(p[2], 10) : null }
+      const raw = await safeExec(sid, metricsCommand)
+      if (disposed || sid !== sessionIdRef.value) return
+      const metrics = parseMetrics(raw, previousCpu)
+      if (metrics.sample) previousCpu = metrics.sample
+      if (metrics.cpu == null && (!metrics.sample || cpuPercent.value == null)) {
+        // First sample, or a host without Linux CPU counters.
+        const idle = await safeExec(sid, "LC_ALL=C top -bn1 2>/dev/null | awk '/Cpu[(]s[)]/ {for (i=2;i<=NF;i++) if ($i ~ /^id/) {print $(i-1); exit}}'")
+        if (disposed || sid !== sessionIdRef.value) return
+        if (idle && Number(idle) >= 0 && Number(idle) <= 100) metrics.cpu = Math.round(100 - Number(idle))
       }
-
-      // Memory (independent command)
-      if (v[3]) {
-        const p = v[3].split(/\s+/)
-        if (p.length >= 2) {
-          const used = parseNum(p[0]); const total = parseNum(p[1])
-          if (used !== null && total !== null && total > 0) { memoryUsedMib.value = used; memoryTotalMib.value = total; memoryPercent.value = Math.round((used / total) * 100) }
-        }
+      for (const key of ['cpu', 'cores', 'mem', 'swap', 'disk']) {
+        if (metrics[key] != null || (key === 'cpu' && metrics.sample)) markOk(key)
+        else markFail(key)
       }
-      // Fallback: /proc/meminfo only if free -m mem failed
-      if (memoryUsedMib.value == null && v[3] === null) {
-        const mi = await safeExec(sid, "cat /proc/meminfo 2>/dev/null | grep -E '^(MemTotal|MemAvailable):' | awk '{print $2}'")
-        if (mi) {
-          const miLines = mi.split('\n').filter(Boolean)
-          if (miLines.length >= 2) {
-            const tKb = parseNum(miLines[0]); const aKb = parseNum(miLines[1])
-            if (tKb !== null && aKb !== null && tKb > 0) {
-              const uKb = tKb - aKb
-              memoryUsedMib.value = Math.round(uKb / 1024); memoryTotalMib.value = Math.round(tKb / 1024); memoryPercent.value = Math.round((uKb / tKb) * 100)
-              markOk('mem')  // fallback succeeded
-            }
-          }
-        }
-      }
-
-      // Swap (independent command)
-      if (v[4]) {
-        const p = v[4].split(/\s+/)
-        if (p.length >= 2) {
-          const used = parseNum(p[0]); const total = parseNum(p[1])
-          if (used !== null && total !== null) { swapUsedMib.value = used; swapTotalMib.value = total; swapPercent.value = total > 0 ? Math.round((used / total) * 100) : 0 }
-        }
-      }
-
-      // CPU percent from 1-min load average
-      if (v[0]) {
-        const la = parseFloatNum(String(v[0]).split(/\s+/)[0])
-        const nc = parseNum(cpuCores.value) || 1
-        if (la !== null && nc > 0) cpuPercent.value = Math.min(100, Math.round((la / nc) * 100))
-      }
-      // Fallback: only run top -bn1 when load-avg path failed
-      if (cpuPercent.value == null) {
-        log.debug(`[${sidTag}] cpu: load-avg failed, trying top -bn1 fallback`)
-        const topResult = await safeExec(sid, "top -bn1 2>/dev/null | grep 'Cpu(s)' | awk '{print $2}' | cut -d'%' -f1", 10000)
-        if (topResult) { const p = parseFloatNum(topResult); if (p !== null) cpuPercent.value = Math.round(p) }
-      }
-
-      const totalMs = Math.round(performance.now() - t0)
-      log.info(`[${sidTag}] dynamic fetched in ${totalMs}ms (cmds:${elapsed}ms) CPU=${cpuPercent.value}% Mem=${memoryPercent.value}% Disk=${diskPercent.value}% Swap=${swapPercent.value ?? '-'}`)
+      if (metrics.cpu != null) cpuPercent.value = metrics.cpu
+      if (metrics.cores) cpuCores.value = metrics.cores
+      if (metrics.disk) [diskTotal.value, diskUsed.value, diskPercent.value] = metrics.disk
+      if (metrics.mem) [memoryUsedMib.value, memoryTotalMib.value, memoryPercent.value] = metrics.mem
+      if (metrics.swap) [swapUsedMib.value, swapTotalMib.value, swapPercent.value] = metrics.swap
       clearStaleIfAllOk()
     } finally {
-      loading.value = false
-      if (!firstLoadDone.value) firstLoadDone.value = true
+      firstLoadDone.value = true
       inflightDynamic = false
     }
   }
@@ -376,6 +298,11 @@ export function useServerData(sessionIdRef) {
   function stopPolling() { clearInterval(timer); timer = null }
 
   watch(sessionIdRef, (sid) => { if (sid && !disposed) startPolling(); else if (!sid) stopPolling() }, { immediate: true })
+  watch(() => settings.monitorRefreshSecs, () => {
+    if (!sessionIdRef.value || disposed) return
+    stopPolling()
+    timer = setInterval(fetchDynamic, Math.max(3, settings.monitorRefreshSecs) * 1000)
+  })
   watch(() => settings.showGeoLookup, (enabled) => {
     if (enabled) fetchGeoLocation()
     else {

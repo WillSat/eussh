@@ -1,6 +1,6 @@
 [package]
 name = "eussh"
-version = "1.3.7"
+version = "2.0.0"
 description = "An SSH client built with Tauri"
 authors = ["Eussh Contributors"]
 edition = "2021"
@@ -14,7 +14,7 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 
 russh = { version = "0.61", default-features = false, features = ["ring", "rsa", "flate2", "async-trait"] }
 aes-gcm = "0.10"

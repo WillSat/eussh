@@ -1,8 +1,7 @@
+use crate::models::connection::ConnectionProfile;
+use crate::state::AppState;
 use serde::Serialize;
 use tauri::{Emitter, State};
-use crate::state::AppState;
-use crate::models::connection::ConnectionProfile;
-use russh::ChannelMsg;
 use tokio::time::{timeout, Duration};
 
 #[derive(Serialize, Clone, Debug)]
@@ -21,10 +20,7 @@ pub async fn connect(
 }
 
 #[tauri::command]
-pub async fn disconnect(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> Result<(), String> {
+pub async fn disconnect(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     state.ssh_manager.disconnect(&session_id).await
 }
 
@@ -69,39 +65,25 @@ pub async fn ping(
         }
         return Err(e);
     }
-    // Dedicated ping: opens its own SSH channel directly, bypassing the exec queue.
-    // Session lock is released immediately after channel open so concurrent operations
-    // (other pings, file transfers, exec commands) are never blocked.
+    // Use an SSH transport ping without creating a shell command channel.
     let t0 = std::time::Instant::now();
     let shared = state.ssh_manager.get_session(&session_id).await?;
-    let mut ch = {
-        let sess = shared.lock().await;
-        sess.channel_open_session()
-            .await
-            .map_err(|e| format!("ping channel open: {}", e))?
-    }; // lock released here
-    ch.exec(true, b"echo 1")
+    timeout(Duration::from_secs(5), async { shared.send_ping().await })
         .await
-        .map_err(|e| format!("ping exec: {}", e))?;
-    // Drain output until channel closes
-    timeout(Duration::from_secs(5), async {
-        loop {
-        match ch.wait().await {
-            Some(ChannelMsg::Data { .. }) => {}
-            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-            _ => {}
-        }
-        }
-    }).await.map_err(|_| "ping timed out after 5s".to_string())?;
+        .map_err(|_| "ping timed out after 5s".to_string())?
+        .map_err(|e| format!("ping failed: {e}"))?;
     let elapsed = t0.elapsed().as_millis();
     if elapsed > 500 {
-        let _ = app_handle.emit("debug-event", serde_json::json!({
-            "session_id": session_id,
-            "level": "warn",
-            "source": "Ping",
-            "message": format!("Ping took {}ms", elapsed),
-            "elapsed_ms": elapsed,
-        }));
+        let _ = app_handle.emit(
+            "debug-event",
+            serde_json::json!({
+                "session_id": session_id,
+                "level": "warn",
+                "source": "Ping",
+                "message": format!("Ping took {}ms", elapsed),
+                "elapsed_ms": elapsed,
+            }),
+        );
     }
     Ok(())
 }
@@ -114,19 +96,29 @@ pub async fn server_traffic(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<TrafficStats, String> {
-    let out = state.ssh_manager.exec_command(&session_id, "cat /proc/net/dev 2>/dev/null || echo ''").await?;
+    let out = state
+        .ssh_manager
+        .exec_command(&session_id, "cat /proc/net/dev 2>/dev/null || echo ''")
+        .await?;
     let mut rx: u64 = 0;
     let mut tx: u64 = 0;
     for line in out.lines().skip(2) {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 10 { continue; }
+        if parts.len() < 10 {
+            continue;
+        }
         // Skip loopback
         let iface = parts[0].trim_end_matches(':');
-        if iface == "lo" { continue; }
+        if iface == "lo" {
+            continue;
+        }
         rx += parts[1].parse::<u64>().unwrap_or(0);
         tx += parts[9].parse::<u64>().unwrap_or(0);
     }
-    Ok(TrafficStats { rx_bytes: rx, tx_bytes: tx })
+    Ok(TrafficStats {
+        rx_bytes: rx,
+        tx_bytes: tx,
+    })
 }
 
 #[tauri::command]
@@ -188,10 +180,7 @@ pub async fn batch_exec(
     }
     let mut results = Vec::new();
     for h in handles {
-        match h.await {
-            Ok(r) => results.push(r),
-            Err(_) => {} // join error — skip
-        }
+        results.push(h.await.map_err(|e| format!("Batch task failed: {e}"))?);
     }
     Ok(results)
 }
@@ -205,7 +194,9 @@ pub async fn confirm_host_key(
     accepted: bool,
     remember: bool,
 ) -> Result<(), String> {
-    state.ssh_manager.host_key_verification
+    state
+        .ssh_manager
+        .host_key_verification
         .confirm(&request_id, accepted, remember)
         .await
 }

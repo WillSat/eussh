@@ -1,4 +1,5 @@
 <script setup>
+import {Folder, FileText} from '@lucide/vue'
 import { useI18n } from '@/composables/useI18n'
 const { t } = useI18n()
 
@@ -60,11 +61,11 @@ function rowClass(name) {
     <tbody>
       <tr v-for="f in files" :key="f.name"
         :class="['cursor-pointer select-none transition-colors', rowClass(f.name)]"
-        @click="emit('select', f, $event)"
-        @dblclick="emit('doubleClick', f)"
+        @click.stop="emit('select', f, $event)"
+        tabindex="0" @keydown.enter.prevent="emit('doubleClick', f)" @dblclick="emit('doubleClick', f)"
         @contextmenu.prevent.stop="emit('contextMenu', f, $event)">
         <td class="py-1 px-3 flex items-center gap-2">
-          <span class="text-base shrink-0" :class="f.is_dir ? 'text-[var(--color-accent)]' : ''">{{ f.is_dir ? '&#x1F4C1;' : '&#x1F4C4;' }}</span>
+          <component :is="f.is_dir?Folder:FileText" style="width:18px;height:18px" :style="{color:f.is_dir?'var(--ink-accent)':'var(--color-text-tertiary)',fill:f.is_dir?'var(--tint)':'none'}"/>
           <span class="truncate" :class="f.name.startsWith('.') ? 'opacity-70' : ''">{{ f.name }}</span>
         </td>
         <td class="py-1 px-2 text-xs text-[var(--color-text-tertiary)] font-mono hidden lg:table-cell">{{ formatPerms(f.perms) }}</td>

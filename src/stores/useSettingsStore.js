@@ -1,9 +1,11 @@
+import { useToast } from '@/composables/useToast'
 import { defineStore } from 'pinia'
 import { invoke } from '@/utils/ipc'
 
 export const useSettingsStore = defineStore('settings', {
   state: () => ({
     theme: 'system',
+    systemDark: typeof window!=='undefined' && !!window.matchMedia?.('(prefers-color-scheme: dark)').matches,
     language: '',
     fontSize: 14,
     fontFamily: "Consolas, 'Courier New'",
@@ -25,7 +27,7 @@ export const useSettingsStore = defineStore('settings', {
     isDark(state) {
       if (state.theme === 'dark') return true
       if (state.theme === 'light') return false
-      return window.matchMedia('(prefers-color-scheme: dark)').matches
+      return state.systemDark
     },
   },
 
@@ -53,7 +55,10 @@ export const useSettingsStore = defineStore('settings', {
           if (s.show_geo_lookup !== undefined) this.showGeoLookup = s.show_geo_lookup
         }
         try { localStorage.setItem('eussh-theme', this.theme) } catch {}
-      } catch (_) {}
+        return config
+      } catch (error) {
+        useToast().error(String(error))
+      }
     },
 
     async save() {
@@ -80,7 +85,7 @@ export const useSettingsStore = defineStore('settings', {
             },
           },
         })
-      } catch (_) {}
+      } catch (error) { useToast().error(String(error)) }
     },
 
     setTheme(theme) {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{oneshot, Mutex};
 
 /// Manages the known_hosts file and pending host-key verification requests.
 ///
@@ -46,7 +46,7 @@ impl HostKeyVerificationManager {
             Ok(f) => f,
             Err(_) => return false,
         };
-        for line in BufReader::new(file).lines().flatten() {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -64,7 +64,7 @@ impl HostKeyVerificationManager {
     /// Used to detect key changes (host known but fingerprint differs).
     pub fn get_known_fingerprint(&self, host: &str) -> Option<String> {
         let file = fs::File::open(&self.known_hosts_path).ok()?;
-        for line in BufReader::new(file).lines().flatten() {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -83,22 +83,25 @@ impl HostKeyVerificationManager {
         let mut entries: Vec<String> = Vec::new();
         let mut replaced = false;
 
-        if let Ok(file) = fs::File::open(&self.known_hosts_path) {
-            for line in BufReader::new(file).lines().flatten() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    entries.push(line);
+        let existing = match fs::read_to_string(&self.known_hosts_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("Failed to read known_hosts: {e}")),
+        };
+        for line in existing.lines().map(str::to_owned) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                entries.push(line);
+                continue;
+            }
+            if let Some((h, _fp)) = trimmed.split_once(' ') {
+                if h == host {
+                    entries.push(format!("{} {}", host, fingerprint));
+                    replaced = true;
                     continue;
                 }
-                if let Some((h, _fp)) = trimmed.split_once(' ') {
-                    if h == host {
-                        entries.push(format!("{} {}", host, fingerprint));
-                        replaced = true;
-                        continue;
-                    }
-                }
-                entries.push(line);
             }
+            entries.push(line);
         }
         if !replaced {
             entries.push(format!("{} {}", host, fingerprint));
@@ -109,7 +112,7 @@ impl HostKeyVerificationManager {
             out.push_str(e);
             out.push('\n');
         }
-        fs::write(&self.known_hosts_path, &out)
+        crate::storage::config_store::replace_file(&self.known_hosts_path, out.as_bytes())
             .map_err(|e| format!("Failed to write known_hosts: {}", e))
     }
 
@@ -147,6 +150,9 @@ impl HostKeyVerificationManager {
             .remove(request_id)
             .ok_or_else(|| "Verification request not found".to_string())?;
 
+        if p.sender.is_closed() {
+            return Err("Verification request expired".into());
+        }
         if accepted && remember {
             self.save_to_known_hosts(&p.host, &p.fingerprint)?;
         }

@@ -7,15 +7,9 @@ const log = useLogger('ConnStore')
 export const useConnectionStore = defineStore('connections', {
   state: () => ({
     profiles: [],
-    connecting: new Set(),
   }),
 
   actions: {
-    async loadProfiles() {
-      const config = await invoke('get_config')
-      this.profiles = config.connections || []
-    },
-
     async saveProfile(profile) {
       const saved = await invoke('save_connection', { profile })
       const idx = this.profiles.findIndex(p => p.id === saved.id)
@@ -32,19 +26,8 @@ export const useConnectionStore = defineStore('connections', {
       this.profiles = this.profiles.filter(p => p.id !== id)
     },
 
-    async connect(profile) {
-      log.info('connect', { id: profile.id, host: profile.host })
-      this.connecting.add(profile.id)
-      try {
-        const sessionId = await invoke('connect', { profile })
-        log.info('connect OK, sessionId:', sessionId)
-        this.connecting.delete(profile.id)
-        return sessionId
-      } catch (e) {
-        log.error('connect FAILED:', e?.message || e)
-        this.connecting.delete(profile.id)
-        throw e
-      }
+    connect(profile) {
+      return invoke('connect', { profile })
     },
 
     async disconnect(sessionId) {
@@ -55,7 +38,7 @@ export const useConnectionStore = defineStore('connections', {
       const profile = this.profiles.find(p => p.id === id)
       if (profile) {
         profile.last_connected = Date.now() / 1000
-        this.saveProfile(profile)
+        this.saveProfile(profile).catch(e => log.warn('last connected', String(e)))
       }
     },
   },

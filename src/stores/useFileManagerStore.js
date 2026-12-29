@@ -1,7 +1,13 @@
 import { defineStore } from 'pinia'
 import { invoke } from '@/utils/ipc'
+import { useLogger } from '@/composables/useLogger'
+import { useToast } from '@/composables/useToast'
 
-const _log = (...args) => { try { console.log('[FMStore]', ...args) } catch {} }
+const log = useLogger('FileManager')
+function reportError(message, error) {
+  log.warn(message, String(error))
+  useToast().error(String(error))
+}
 
 export const useFileManagerStore = defineStore('filemanager', {
   state: () => ({
@@ -26,77 +32,64 @@ export const useFileManagerStore = defineStore('filemanager', {
     _files(sid) { return this.entries[sid] || [] },
     _sels(sid) { return this.selections[sid] || [] },
 
-    sortFiles(files) {
-      if (!files) return []
-      return [...files].sort((a, b) => {
-        if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1
-        return a.name.toLowerCase().localeCompare(b.name.toLowerCase())
-      })
+    release(sid) {
+      for (const key of ['paths', 'entries', 'loading', 'errors', 'selections', 'clipboards', 'navBack', 'navForward', 'lastClicked']) {
+        delete this[key][sid]
+      }
     },
 
-    // --- Directory loading ---
-    async loadDir(sid, path) {
-      this.loading[sid] = true
+    async loadDir(sid, path, direction = 'refresh') {
+      const request = Symbol()
+      this.loading[sid] = request
       this.errors[sid] = null
       try {
         const files = await invoke('file_list', { sessionId: sid, path })
+        if (this.loading[sid] !== request) return
+        const current = this._path(sid)
+        if (direction !== 'refresh' && current !== path) {
+          const back = this.navBack[sid] ??= []
+          const forward = this.navForward[sid] ??= []
+          if (direction === 'back') {
+            back.pop()
+            forward.push(current)
+          } else {
+            back.push(current)
+            if (direction === 'forward') forward.pop()
+            else forward.length = 0
+          }
+        }
         this.paths[sid] = path
-        this.entries[sid] = this.sortFiles(files)
+        this.entries[sid] = files
         this.selections[sid] = []
         this.lastClicked[sid] = null
       } catch (e) {
-        this.errors[sid] = e?.message || String(e)
+        if (this.loading[sid] === request) this.errors[sid] = e?.message || String(e)
       } finally {
-        this.loading[sid] = false
+        if (this.loading[sid] === request) this.loading[sid] = false
       }
     },
 
-    async refresh(sid) {
-      await this.loadDir(sid, this._path(sid))
+    refresh(sid) {
+      if (sid in this.loading && !this.loading[sid]) return this.loadDir(sid, this._path(sid))
     },
 
-    // --- Navigation ---
-    async navigateInto(sid, dirName) {
+    navigateInto(sid, dirName) {
       const current = this._path(sid)
-      const newPath = current === '/' ? '/' + dirName : current + '/' + dirName
-      const back = this.navBack[sid] || []
-      this.navBack[sid] = [...back, current]
-      this.navForward[sid] = []
-      await this.loadDir(sid, newPath)
+      return this.navigateTo(sid, current === '/' ? '/' + dirName : current + '/' + dirName)
     },
 
-    async navigateBack(sid) {
-      const back = this.navBack[sid] || []
-      if (back.length === 0) return
-      const prev = back.pop()
-      const forward = this.navForward[sid] || []
-      forward.push(this._path(sid))
-      this.navBack[sid] = back
-      this.navForward[sid] = forward
-      await this.loadDir(sid, prev)
+    navigateBack(sid) {
+      const path = this.navBack[sid]?.at(-1)
+      if (path) return this.loadDir(sid, path, 'back')
     },
 
-    async navigateForward(sid) {
-      const forward = this.navForward[sid] || []
-      if (forward.length === 0) return
-      const next = forward.pop()
-      const back = this.navBack[sid] || []
-      back.push(this._path(sid))
-      this.navBack[sid] = back
-      this.navForward[sid] = forward
-      await this.loadDir(sid, next)
+    navigateForward(sid) {
+      const path = this.navForward[sid]?.at(-1)
+      if (path) return this.loadDir(sid, path, 'forward')
     },
 
-    async navigateTo(sid, path) {
-      const current = this._path(sid)
-      if (path === current) return
-      if (this.navBack[sid]) {
-        this.navBack[sid] = [...this.navBack[sid], current]
-      } else {
-        this.navBack[sid] = [current]
-      }
-      this.navForward[sid] = []
-      await this.loadDir(sid, path)
+    navigateTo(sid, path) {
+      if (path !== this._path(sid)) return this.loadDir(sid, path, 'navigate')
     },
 
     // --- Selection ---
@@ -135,7 +128,7 @@ export const useFileManagerStore = defineStore('filemanager', {
           } else {
             await invoke('file_copy', { sessionId: sid, src, dst })
           }
-        } catch (e) { _log('paste error', e) }
+        } catch (e) { reportError('paste', e) }
       }
       if (cb.operation === 'cut') { this.clipboards[sid] = null }
       await this.refresh(sid)
@@ -152,7 +145,7 @@ export const useFileManagerStore = defineStore('filemanager', {
       do { newName = `${base} (${n})${ext}`; n++ }
       while (files.some(f => f.name === newName))
       const dst = dir === '/' ? '/' + newName : dir + '/' + newName
-      try { await invoke('file_copy', { sessionId: sid, src, dst }) } catch (e) { _log('dup error', e) }
+      try { await invoke('file_copy', { sessionId: sid, src, dst }) } catch (e) { reportError('dup', e) }
       await this.refresh(sid)
     },
 
@@ -160,7 +153,7 @@ export const useFileManagerStore = defineStore('filemanager', {
       const dir = this._path(sid)
       const src = dir === '/' ? '/' + oldName : dir + '/' + oldName
       const dst = dir === '/' ? '/' + newName : dir + '/' + newName
-      try { await invoke('file_rename', { sessionId: sid, oldPath: src, newPath: dst }) } catch (e) { _log('rename error', e) }
+      try { await invoke('file_rename', { sessionId: sid, oldPath: src, newPath: dst }) } catch (e) { reportError('rename', e) }
       await this.refresh(sid)
     },
 
@@ -171,14 +164,14 @@ export const useFileManagerStore = defineStore('filemanager', {
       for (const name of sels) {
         const entry = files.find(f => f.name === name)
         const path = this._path(sid) === '/' ? '/' + name : this._path(sid) + '/' + name
-        try { await invoke('file_remove', { sessionId: sid, path, isDir: entry?.is_dir || false }) } catch (e) { _log('remove error', e) }
+        try { await invoke('file_remove', { sessionId: sid, path, isDir: entry?.is_dir || false }) } catch (e) { reportError('remove', e) }
       }
       await this.refresh(sid)
     },
 
     async mkdir(sid, name) {
       const path = this._path(sid) === '/' ? '/' + name : this._path(sid) + '/' + name
-      try { await invoke('file_mkdir', { sessionId: sid, path }) } catch (e) { _log('mkdir error', e) }
+      try { await invoke('file_mkdir', { sessionId: sid, path }) } catch (e) { reportError('mkdir', e) }
       await this.refresh(sid)
     },
 
@@ -186,12 +179,12 @@ export const useFileManagerStore = defineStore('filemanager', {
     async download(sid, remoteName) {
       const dir = this._path(sid)
       const remotePath = dir === '/' ? '/' + remoteName : dir + '/' + remoteName
-      _log('download', remotePath)
+      log.debug('download', remotePath)
       try {
         const data = await invoke('file_read', { sessionId: sid, remotePath })
         return { name: remoteName, data: new Uint8Array(data) }
       } catch (e) {
-        _log('download error', e)
+        reportError('download', e)
         throw e
       }
     },
@@ -199,12 +192,12 @@ export const useFileManagerStore = defineStore('filemanager', {
     async upload(sid, fileName, data) {
       const dir = this._path(sid)
       const remotePath = dir === '/' ? '/' + fileName : dir + '/' + fileName
-      _log('upload', remotePath)
+      log.debug('upload', remotePath)
       try {
         await invoke('file_write', { sessionId: sid, remotePath, data: Array.from(data) })
         await this.refresh(sid)
       } catch (e) {
-        _log('upload error', e)
+        reportError('upload', e)
         throw e
       }
     },
@@ -212,12 +205,12 @@ export const useFileManagerStore = defineStore('filemanager', {
     async downloadDir(sid, remoteName) {
       const dir = this._path(sid)
       const remotePath = dir === '/' ? '/' + remoteName : dir + '/' + remoteName
-      _log('downloadDir', remotePath)
+      log.debug('downloadDir', remotePath)
       try {
         const data = await invoke('file_download_dir', { sessionId: sid, remotePath })
         return { name: remoteName + '.tar.gz', data: new Uint8Array(data) }
       } catch (e) {
-        _log('downloadDir error', e)
+        reportError('downloadDir', e)
         throw e
       }
     },
@@ -225,18 +218,17 @@ export const useFileManagerStore = defineStore('filemanager', {
     async chmod(sid, name, mode) {
       const dir = this._path(sid)
       const path = dir === '/' ? '/' + name : dir + '/' + name
-      try { await invoke('file_chmod', { sessionId: sid, path, mode }) } catch (e) { _log('chmod error', e) }
+      try { await invoke('file_chmod', { sessionId: sid, path, mode }) } catch (e) { reportError('chmod', e) }
       await this.refresh(sid)
     },
 
-    async uploadPath(sid, localPath) {
-      const dir = this._path(sid)
-      _log('uploadPath', localPath, 'to', dir)
+    async uploadPath(sid, localPath, dir = this._path(sid)) {
+      log.debug('uploadPath', { localPath, dir })
       try {
         await invoke('file_upload_path', { sessionId: sid, localPath, remoteDir: dir })
         await this.refresh(sid)
       } catch (e) {
-        _log('uploadPath error', e)
+        reportError('uploadPath', e)
         throw e
       }
     },

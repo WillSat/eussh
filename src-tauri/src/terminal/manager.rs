@@ -5,16 +5,8 @@ use tauri::Emitter;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-struct LocalPtyHandle {
-    stdin_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    resize_tx: tokio::sync::mpsc::UnboundedSender<(u16, u16)>,
-    read_handle: tokio::task::JoinHandle<()>,
-    write_handle: tokio::task::JoinHandle<()>,
-    resize_handle: tokio::task::JoinHandle<()>,
-}
-
 pub struct LocalTerminalManager {
-    sessions: Arc<RwLock<HashMap<String, LocalPtyHandle>>>,
+    sessions: Arc<RwLock<HashMap<String, LocalPtySession>>>,
 }
 
 impl LocalTerminalManager {
@@ -32,25 +24,23 @@ impl LocalTerminalManager {
     ) -> Result<String, String> {
         let session_id = Uuid::new_v4().to_string();
 
-        let session = LocalPtySession::spawn(
-            app_handle.clone(),
-            session_id.clone(),
-            cols,
-            rows,
-        )?;
-
-        let handle = LocalPtyHandle {
-            stdin_tx: session.stdin_tx,
-            resize_tx: session.resize_tx,
-            read_handle: session.read_handle,
-            write_handle: session.write_handle,
-            resize_handle: session.resize_handle,
-        };
-
+        let (session, relay) =
+            LocalPtySession::spawn(app_handle.clone(), session_id.clone(), cols, rows)?;
         self.sessions
             .write()
             .await
-            .insert(session_id.clone(), handle);
+            .insert(session_id.clone(), session);
+        let registry = Arc::downgrade(&self.sessions);
+        let id = session_id.clone();
+        tokio::spawn(async move {
+            let _ = relay.await;
+            if let Some(sessions) = registry.upgrade() {
+                let finished = sessions.write().await.remove(&id);
+                if let Some(session) = finished {
+                    tokio::task::spawn_blocking(move || drop(session));
+                }
+            }
+        });
 
         let _ = app_handle.emit(
             "connection-status",
@@ -72,12 +62,7 @@ impl LocalTerminalManager {
         Ok(())
     }
 
-    pub async fn resize(
-        &self,
-        session_id: &str,
-        cols: u16,
-        rows: u16,
-    ) -> Result<(), String> {
+    pub async fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
         let sessions = self.sessions.read().await;
         let handle = sessions
             .get(session_id)
@@ -90,11 +75,11 @@ impl LocalTerminalManager {
     }
 
     pub async fn kill(&self, session_id: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.write().await;
-        if let Some(handle) = sessions.remove(session_id) {
-            handle.read_handle.abort();
-            handle.write_handle.abort();
-            handle.resize_handle.abort();
+        let session = self.sessions.write().await.remove(session_id);
+        if let Some(session) = session {
+            tokio::task::spawn_blocking(move || drop(session))
+                .await
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }

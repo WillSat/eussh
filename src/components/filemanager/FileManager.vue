@@ -1,9 +1,10 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, watch, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useFileManagerStore } from '@/stores/useFileManagerStore'
 import { useI18n } from '@/composables/useI18n'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
-import { listen } from '@tauri-apps/api/event'
+import { Search, List, LayoutGrid, RefreshCw, FolderPlus, CloudUpload, FolderOpen } from '@lucide/vue'
+import Modal from '@/components/common/Modal.vue'
 import BreadcrumbBar from './BreadcrumbBar.vue'
 import FileListView from './FileListView.vue'
 import FileIconView from './FileIconView.vue'
@@ -11,6 +12,7 @@ import ContextMenu from './ContextMenu.vue'
 import RoseSpinner from '@/components/common/RoseSpinner.vue'
 
 const props = defineProps({
+  isActive: Boolean,
   sessionId: { type: String, required: true },
 })
 
@@ -18,7 +20,10 @@ const fm = useFileManagerStore()
 const { t } = useI18n()
 
 const currentDir = computed(() => fm.paths[props.sessionId] || '/')
-const files = computed(() => fm.entries[props.sessionId] || [])
+const query=ref('')
+const deletion=ref('')
+watch(currentDir,()=>query.value='')
+const files = computed(() => (fm.entries[props.sessionId] || []).filter(f=>f.name.toLowerCase().includes(query.value.toLowerCase())))
 const loading = computed(() => fm.loading[props.sessionId])
 const error = computed(() => fm.errors[props.sessionId])
 const sels = computed(() => fm.selections[props.sessionId] || [])
@@ -40,29 +45,27 @@ const renameName = ref('')
 const dragOver = ref(false)
 
 // Cleanup references declared at top level so onBeforeUnmount always fires
-let unlistenSftp = null
-let unlistenDrag = null
+let disposed = false
+let unlistenDrag
 
 onBeforeUnmount(() => {
-  unlistenSftp?.()
+  disposed = true
   unlistenDrag?.()
+  fm.release(props.sessionId)
   window.removeEventListener('resize', hideContextMenu)
 })
 
 onMounted(async () => {
-  await fm.loadDir(props.sessionId, currentDir.value)
-  unlistenSftp = await listen('sftp-progress', (e) => {
-    if (e.payload.session_id === props.sessionId) {
-      if (e.payload.total_bytes > 0 && e.payload.bytes_transferred >= e.payload.total_bytes) {
-        setTimeout(() => fm.refresh(props.sessionId), 500)
-      }
-    }
-  })
-
+  fm.loadDir(props.sessionId, currentDir.value)
+  window.addEventListener('resize', hideContextMenu)
   // Drag-drop from local filesystem
   try {
     const webview = getCurrentWebviewWindow()
     unlistenDrag = await webview.onDragDropEvent((event) => {
+      if (disposed || !props.isActive || document.querySelector('dialog[open]')) {
+        dragOver.value = false
+        return
+      }
       if (event.payload.type === 'enter') { dragOver.value = true }
       else if (event.payload.type === 'leave') { dragOver.value = false }
       else if (event.payload.type === 'drop') {
@@ -70,17 +73,19 @@ onMounted(async () => {
         handleDrop(event.payload.paths || [])
       }
     })
+    if (disposed) unlistenDrag()
   } catch (e) {
     console.warn('FileManager: drag-drop registration failed', e)
   }
 
-  window.addEventListener('resize', hideContextMenu)
 })
 
 async function handleDrop(paths) {
+  const directory = currentDir.value
   for (const path of paths) {
+    if (disposed) break
     try {
-      await fm.uploadPath(props.sessionId, path)
+      await fm.uploadPath(props.sessionId, path, directory)
     } catch (e) {
       console.error('Drop upload failed:', e)
     }
@@ -125,7 +130,7 @@ function ctxCopy() { const e = ctx.value.entry; if (e) { ensureSelected(e.name);
 function ctxCut() { const e = ctx.value.entry; if (e) { ensureSelected(e.name); fm.cutItems(props.sessionId); hideContextMenu() } }
 function ctxPaste() { fm.pasteItems(props.sessionId); hideContextMenu() }
 function ctxDuplicate() { const e = ctx.value.entry; if (e) { fm.duplicateItem(props.sessionId, e.name); hideContextMenu() } }
-function ctxDelete() { const e = ctx.value.entry; if (e) { ensureSelected(e.name); fm.deleteItems(props.sessionId); hideContextMenu() } }
+function ctxDelete() { const e = ctx.value.entry; if (e) { deletion.value=e.name; hideContextMenu() } }
 function ctxRename() { const e = ctx.value.entry; if (e) { renameTarget.value = e.name; renameName.value = e.name; hideContextMenu() } }
 function ctxNewFolder() { newFolderPrompt.value = true; newFolderName.value = ''; hideContextMenu() }
 function ctxChmod() { const e = ctx.value.entry; if (e) { chmodPrompt.value = e.name; chmodMode.value = e.perms || '755'; hideContextMenu() } }
@@ -149,31 +154,20 @@ async function submitNewFolder() {
   newFolderPrompt.value = false
 }
 
-function formatSize(bytes) {
-  if (bytes === 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(1024))
-  return (bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1) + ' ' + units[i]
+function remove(){
+  ensureSelected(deletion.value)
+  fm.deleteItems(props.sessionId)
+  deletion.value=''
 }
 </script>
-
 <template>
-  <div class="h-full flex flex-col bg-[var(--color-bg-primary)] select-none" :class="{ 'ring-2 ring-[var(--color-accent)]': dragOver }">
-    <!-- Toolbar -->
-    <div class="flex items-center h-8 px-2 gap-1 bg-[var(--color-bg-secondary)] shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
-      <button @click="fm.setViewMode('list')"
-        :class="['px-2 py-0.5 text-[11px] rounded transition-colors', fm.viewMode === 'list' ? 'bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]' : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]']"
-      >&#x2630;</button>
-      <button @click="fm.setViewMode('icon')"
-        :class="['px-2 py-0.5 text-[11px] rounded transition-colors', fm.viewMode === 'icon' ? 'bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]' : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]']"
-      >&#x25A6;</button>
-      <span class="w-px h-4 bg-[var(--color-bg-tertiary)] mx-1" />
-      <button @click="fm.refresh(props.sessionId)" class="px-2 py-0.5 text-[11px] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] rounded transition-colors">
-        &#x21BB;
-      </button>
-      <button @click="ctxNewFolder()" class="px-2 py-0.5 text-[11px] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] rounded transition-colors">
-        + {{ t('filemanager.newFolder') }}
-      </button>
+  <div class="files h-full flex flex-col bg-[var(--color-bg-primary)] select-none" :class="{ 'ring-2 ring-[var(--color-accent)]': dragOver }">
+    <div class="flex items-center py-3 px-4 gap-2">
+      <button class="btn" @click="ctxNewFolder"><FolderPlus/>{{t('filemanager.newFolder')}}</button>
+      <button class="icon-btn" :title="t('overview.portRefresh')" @click="fm.refresh(sessionId)"><RefreshCw/></button>
+      <div class="field ml-auto w-48"><Search/><input v-model="query" type="search" :placeholder="t('ui.filter')"/></div>
+      <button class="icon-btn" :title="t('ui.list')" :class="{chosen:fm.viewMode==='list'}" @click="fm.setViewMode('list')"><List/></button>
+      <button class="icon-btn" :title="t('ui.grid')" :class="{chosen:fm.viewMode==='icon'}" @click="fm.setViewMode('icon')"><LayoutGrid/></button>
     </div>
 
     <!-- Breadcrumb -->
@@ -195,7 +189,7 @@ function formatSize(bytes) {
       </div>
       <div v-if="error" class="text-sm text-[var(--color-danger)] p-4">{{ error }}</div>
       <div v-if="!loading && files.length === 0 && !error" class="flex items-center justify-center h-full">
-        <p class="text-sm text-[var(--color-text-tertiary)]">{{ t('filemanager.emptyDir') }}</p>
+        <div class="subtle text-center"><FolderOpen class="mx-auto mb-3" style="width:36px;height:36px"/>{{ t(query?'ui.none':'filemanager.emptyDir') }}</div>
       </div>
 
       <FileListView v-if="fm.viewMode === 'list' && files.length > 0"
@@ -222,50 +216,29 @@ function formatSize(bytes) {
       @delete="ctxDelete" @new-folder="ctxNewFolder" @chmod="ctxChmod"
     />
 
-    <!-- Rename Input (inline modal) -->
-    <Teleport to="body">
-      <div v-if="renameTarget" class="fixed inset-0 z-[70] flex items-center justify-center bg-black/20" @click="renameTarget = null">
-        <div class="bg-[var(--color-bg-primary)] rounded-[var(--radius-md)] shadow-[var(--shadow-lg)] p-4 w-72 select-none" @click.stop>
-          <p class="text-sm text-[var(--color-text-primary)] mb-2">{{ t('filemanager.renamePrompt', { name: renameTarget }) }}</p>
-          <input v-model="renameName" @keyup.enter="submitRename()" @keyup.escape="renameTarget = null"
-            ref="renameInput" class="w-full px-2 py-1 text-sm rounded-[var(--radius-sm)] bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]" />
-          <div class="flex justify-end gap-2 mt-3">
-            <button @click="renameTarget = null" class="px-3 py-1 text-xs text-[var(--color-text-secondary)]">{{ t('filemanager.cancel') }}</button>
-            <button @click="submitRename()" class="px-3 py-1 text-xs bg-[var(--color-accent)] text-white rounded">{{ t('filemanager.rename') }}</button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
-
-    <!-- New Folder Input -->
-    <Teleport to="body">
-      <div v-if="newFolderPrompt" class="fixed inset-0 z-[70] flex items-center justify-center bg-black/20" @click="newFolderPrompt = false">
-        <div class="bg-[var(--color-bg-primary)] rounded-[var(--radius-md)] shadow-[var(--shadow-lg)] p-4 w-72 select-none" @click.stop>
-          <p class="text-sm text-[var(--color-text-primary)] mb-2">{{ t('filemanager.newFolderPrompt') }}</p>
-          <input v-model="newFolderName" @keyup.enter="submitNewFolder()" @keyup.escape="newFolderPrompt = false"
-            class="w-full px-2 py-1 text-sm rounded-[var(--radius-sm)] bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]" />
-          <div class="flex justify-end gap-2 mt-3">
-            <button @click="newFolderPrompt = false" class="px-3 py-1 text-xs text-[var(--color-text-secondary)]">{{ t('filemanager.cancel') }}</button>
-            <button @click="submitNewFolder()" class="px-3 py-1 text-xs bg-[var(--color-accent)] text-white rounded">{{ t('filemanager.create') }}</button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
-
-    <!-- Chmod Input -->
-    <Teleport to="body">
-      <div v-if="chmodPrompt" class="fixed inset-0 z-[70] flex items-center justify-center bg-black/20" @click="chmodPrompt = null">
-        <div class="bg-[var(--color-bg-primary)] rounded-[var(--radius-md)] shadow-[var(--shadow-lg)] p-4 w-72 select-none" @click.stop>
-          <p class="text-sm text-[var(--color-text-primary)] mb-2">{{ t('filemanager.permissionsFor', { name: chmodPrompt }) }}</p>
-          <input v-model="chmodMode" @keyup.enter="submitChmod()" @keyup.escape="chmodPrompt = null"
-            class="w-full px-2 py-1 text-sm rounded-[var(--radius-sm)] bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)] font-mono" />
-          <p class="text-[10px] text-[var(--color-text-tertiary)] mt-1">{{ t('filemanager.chmodHint') }}</p>
-          <div class="flex justify-end gap-2 mt-3">
-            <button @click="chmodPrompt = null" class="px-3 py-1 text-xs text-[var(--color-text-secondary)]">{{ t('filemanager.cancel') }}</button>
-            <button @click="submitChmod()" class="px-3 py-1 text-xs bg-[var(--color-accent)] text-white rounded">{{ t('filemanager.apply') }}</button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
+    <div class="subtle flex gap-2 items-center px-4 py-2 border-t border-[var(--color-divider)]"><CloudUpload/>{{t('ui.drop')}}</div>
+    <Modal v-if="deletion" visible :title="t('ui.delete',{name:deletion})" @close="deletion=''">
+      <p class="subtle">{{t('ui.irreversible')}}</p>
+      <div class="flex justify-end gap-2 mt-5"><button class="btn" @click="deletion=''">{{t('connection.cancel')}}</button><button class="btn danger" @click="remove">{{t('connection.delete')}}</button></div>
+    </Modal>
+    <Modal v-if="renameTarget" visible :title="t('filemanager.renamePrompt',{name:renameTarget})" @close="renameTarget=null">
+      <form @submit.prevent="submitRename"><div class="field"><input autofocus required v-model="renameName" pattern="[^/]+"></div><button class="btn primary">{{t('filemanager.rename')}}</button></form>
+    </Modal>
+    <Modal v-if="newFolderPrompt" visible :title="t('filemanager.newFolder')" @close="newFolderPrompt=false">
+      <form @submit.prevent="submitNewFolder"><div class="field"><input autofocus required v-model="newFolderName" pattern="[^/]+"></div><button class="btn primary">{{t('filemanager.create')}}</button></form>
+    </Modal>
+    <Modal v-if="chmodPrompt" visible :title="t('filemanager.permissionsFor',{name:chmodPrompt})" @close="chmodPrompt=null">
+      <form @submit.prevent="submitChmod"><div class="field"><input autofocus required v-model="chmodMode" pattern="[0-7]{3,4}"></div><button class="btn primary">{{t('filemanager.apply')}}</button></form>
+      <p class="subtle mt-2">{{t('filemanager.chmodHint')}}</p>
+    </Modal>
   </div>
 </template>
+<style scoped>
+form{display:flex;gap:10px}
+form .field{flex:1}
+.files{container-type:inline-size}
+.files :deep(td){height:39px;border-bottom:1px solid var(--color-divider);font-size:12px;white-space:nowrap}
+.files :deep(th){background:var(--color-bg-secondary);height:34px;position:sticky;top:0;z-index:1}
+.files :deep(td:first-child){font-size:13px}
+@container(max-width:690px){.files :deep(tr>*:nth-child(3)),.files :deep(tr>*:nth-child(4)){display:none}}
+</style>

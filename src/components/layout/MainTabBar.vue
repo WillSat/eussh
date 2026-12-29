@@ -1,103 +1,34 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { computed, watch, ref } from 'vue'
+import { LayoutDashboard, Terminal, Folder, X, SquareTerminal, FolderPlus } from '@lucide/vue'
 import { useServerStore } from '@/stores/useServerStore'
 import { useI18n } from '@/composables/useI18n'
 const { t } = useI18n()
-
-const serverStore = useServerStore()
-
-const server = computed(() => serverStore.activeServer)
-const tabs = computed(() => server.value?.tabs || [])
-const activeTabId = computed(() => server.value?.activeTabId || 'overview')
-
-function selectTab(tabId) {
-  if (!server.value) return
-  serverStore.setActiveTab(server.value.id, tabId)
-}
-
-function closeTab(tab) {
-  if (!server.value) return
-  serverStore.removeTab(server.value.id, tab.id)
-}
-
-function addTerminal() {
-  if (!server.value) return
-  serverStore.addTerminalTab(server.value.id)
-  dropdownVisible.value = false
-}
-
-function addFileManager() {
-  if (!server.value) return
-  serverStore.addFileManagerTab(server.value.id)
-  dropdownVisible.value = false
-}
-
-const dropdownVisible = ref(false)
-const dropdownX = ref(0)
-const dropdownY = ref(0)
-
-const winW = computed(() => window.innerWidth)
-
-function toggleDropdown(e) {
-  const rect = e.currentTarget.getBoundingClientRect()
-  dropdownX.value = rect.left
-  dropdownY.value = rect.bottom + 4
-  dropdownVisible.value = !dropdownVisible.value
-}
+const store = useServerStore()
+const server = computed(() => store.activeServer)
+const tabs = ref()
+const types = {overview:[LayoutDashboard,'ui.overview'],terminal:[Terminal,'ui.terminal'],filemanager:[Folder,'overview.fileManager']}
+watch(() => server.value?.activeTabId, () => tabs.value?.querySelector('.current')?.scrollIntoView({block:'nearest',inline:'nearest'}),{flush:'post'})
 </script>
-
 <template>
-  <div
-    v-if="server"
-    class="flex items-center h-9 shrink-0 select-none
-      bg-[var(--color-bg-secondary)] shadow-[0_1px_3px_rgba(0,0,0,0.04)]"
-  >
-    <div class="flex items-center h-full overflow-x-auto">
-      <button
-        v-for="tab in tabs"
-        :key="tab.id"
-        @click="selectTab(tab.id)"
-        :class="[
-          'group flex items-center gap-2 h-full px-3 text-[13px] font-medium whitespace-nowrap transition-colors',
-          tab.id === activeTabId
-            ? 'bg-[var(--color-bg-primary)] text-[var(--color-text-primary)]'
-            : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-tertiary)]',
-        ]"
-      >
-        <span>{{ tab.title }}</span>
-        <span
-          v-if="tab.type !== 'overview'"
-          @click.stop="closeTab(tab)"
-          class="w-4 h-4 flex items-center justify-center rounded text-[var(--color-text-tertiary)]
-            hover:bg-[var(--color-bg-tertiary)] hover:text-[var(--color-text-primary)]
-            transition-colors text-[10px] ml-0.5"
-        >&#x2715;</span>
-      </button>
+  <div v-if="server" class="bar">
+    <div ref="tabs" class="tabs">
+      <div v-for="tab in server.tabs" :key="tab.id" :class="{current:server.activeTabId===tab.id}" class="tab">
+        <button @click="store.setActiveTab(server.id,tab.id)"><component :is="types[tab.type][0]"/>{{t(types[tab.type][1])}} {{tab.title.match(/\d+$/)?.[0]}}</button>
+        <button v-if="tab.type!=='overview'" class="icon-btn" :title="t('ui.close')" @click="store.removeTab(server.id,tab.id)"><X/></button>
+      </div>
     </div>
-    <div class="relative">
-      <button
-        @click="toggleDropdown"
-        class="w-6 h-6 flex items-center justify-center rounded text-[var(--color-text-secondary)]
-          hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-tertiary)] transition-colors shrink-0 mx-1 text-sm"
-        title="Add"
-      >+</button>
-      <Teleport to="body">
-        <div v-if="dropdownVisible" class="fixed inset-0 z-[55]" @click="dropdownVisible = false" @contextmenu.prevent="dropdownVisible = false">
-          <div
-            class="fixed bg-[var(--color-bg-primary)] rounded-[var(--radius-sm)] shadow-[var(--shadow-lg)] py-1 min-w-[160px] text-[13px] select-none"
-            :style="{ left: Math.min(dropdownX, winW - 170) + 'px', top: dropdownY + 'px' }"
-          >
-            <button @click="addTerminal"
-              class="w-full text-left px-3 py-1.5 hover:bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]">
-              {{ t('tabbar.newTerminal') }}
-            </button>
-            <button @click="addFileManager"
-              class="w-full text-left px-3 py-1.5 hover:bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]">
-              {{ t('tabbar.newFileManager') }}
-            </button>
-          </div>
-        </div>
-      </Teleport>
-    </div>
+    <button class="icon-btn ml-auto" :title="t('tabbar.newTerminal')" @click="store.addTerminalTab(server.id)"><SquareTerminal/></button>
+    <button class="icon-btn" :title="t('tabbar.newFileManager')" @click="store.addFileManagerTab(server.id)"><FolderPlus/></button>
   </div>
 </template>
+<style scoped>
+.bar,.tabs,.tab,.tab button{display:flex;align-items:center;flex:none}
+.bar{height:41px;padding:0 12px;gap:3px;background:var(--color-bg-secondary);border-bottom:1px solid var(--color-divider)}
+.tabs{min-width:0;overflow:auto;flex:initial;scrollbar-width:none}
+.tab{height:40px;padding:0 10px;border-bottom:2px solid transparent;color:var(--color-text-secondary);gap:5px}
+.tab button{gap:7px;height:100%;font-size:12px}
+.tab svg{width:15px}
+.tab .icon-btn{width:21px;height:21px}
+.current{color:var(--ink-accent);border-color:var(--color-accent);font-weight:600;background:var(--color-bg-primary)}
+</style>

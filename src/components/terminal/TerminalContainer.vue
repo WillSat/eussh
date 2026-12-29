@@ -12,7 +12,7 @@ const props = defineProps({
 })
 
 const sessionIdRef = toRef(props, 'sessionId')
-const { term, containerRef, init, refitAndFocus, getSelection } = useXterm(sessionIdRef)
+const { term, containerRef, init, refitAndFocus, getSelection } = useXterm(sessionIdRef, { isActive: toRef(props, 'isActive') })
 
 const settings = useSettingsStore()
 const terminalBg = computed(() => getTerminalTheme(settings.terminalColorPreset).background)
@@ -68,7 +68,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="containerRef" class="terminal-container h-full w-full p-2" :style="{ backgroundColor: terminalBg }" />
+  <div ref="containerRef" class="terminal-container h-full w-full p-4" :style="{ backgroundColor: terminalBg }" />
   <TerminalMenu
     :visible="menuVisible"
     :x="menuX"

@@ -1,5 +1,6 @@
 <script setup>
 import { ref, reactive, watch } from 'vue'
+import {Eye,EyeOff,KeyRound,Lock,Trash2} from '@lucide/vue'
 import Modal from '../common/Modal.vue'
 import { useI18n } from '@/composables/useI18n'
 
@@ -8,6 +9,8 @@ const { t } = useI18n()
 const props = defineProps({
   visible: { type: Boolean, default: false },
   connection: { type: Object, default: null },
+  busy:Boolean,
+  failure:String,
   showDelete: { type: Boolean, default: false },
 })
 
@@ -28,6 +31,8 @@ const form = reactive({
 })
 
 const errors = ref({})
+const reveal = ref(false)
+const deleting = ref(false)
 
 watch(() => props.connection, (conn) => {
   if (conn) {
@@ -67,7 +72,7 @@ function validate() {
   return Object.keys(e).length === 0
 }
 
-function onSubmit() {
+function onSubmit(open) {
   if (!validate()) return
 
   const id = props.connection?.id || ''
@@ -82,146 +87,67 @@ function onSubmit() {
     port: Number(form.port),
     username: form.username.trim(),
     auth_method: authMethod,
-    group: null,
+    group: props.connection?.group ?? null,
+    nickname: props.connection?.nickname ?? null,
     keepalive_seconds: form.keepaliveSeconds || null,
     reconnect_enabled: form.reconnectEnabled,
     reconnect_max_attempts: form.reconnectEnabled ? form.reconnectMaxAttempts : null,
     last_connected: props.connection?.last_connected || null,
-  })
+  }, open)
 }
 </script>
 
 <template>
-  <Modal :visible="visible" :title="t(connection?.id ? 'connection.editTitle' : 'connection.newTitle')" @close="emit('close')">
-    <form @submit.prevent="onSubmit" class="space-y-3">
-      <div>
-        <label class="block text-xs font-medium text-[var(--color-text-secondary)] mb-1">{{ t('connection.name') }}</label>
-        <input v-model="form.name" type="text" placeholder="My Server"
-          class="w-full px-3 py-1.5 text-sm rounded-[var(--radius-sm)]
-            bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]
-            focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)] transition-colors" />
-        <p v-if="errors.name" class="text-xs text-[var(--color-danger)] mt-0.5">{{ errors.name }}</p>
-      </div>
-
+  <Modal :visible="visible" :title="t(connection?.id?'connection.editTitle':'connection.newTitle')" @close="!busy && emit('close')">
+    <p v-if="failure" role="alert" class="mb-3 break-all text-[var(--color-danger)]">{{failure}}</p>
+    <template v-if="deleting">
+      <h3 class="text-base font-medium break-all">{{t('ui.delete',{name:connection.name})}}</h3>
+      <p class="subtle mt-2">{{t('ui.irreversible')}}</p>
+      <footer><button class="btn" @click="deleting=false">{{t('connection.cancel')}}</button><button class="btn danger" @click="emit('delete',connection.id)">{{t('connection.delete')}}</button></footer>
+    </template>
+    <form v-else @submit.prevent="onSubmit($event.submitter?.value==='open')">
+      <label>{{t('connection.name')}}<span class="field"><input autofocus v-model="form.name" placeholder="Production"></span><small>{{errors.name}}</small></label>
       <div class="flex gap-3">
-        <div class="flex-1">
-          <label class="block text-xs font-medium text-[var(--color-text-secondary)] mb-1">{{ t('connection.host') }}</label>
-          <input v-model="form.host" type="text" placeholder="192.168.1.5"
-            class="w-full px-3 py-1.5 text-sm rounded-[var(--radius-sm)] border border-[var(--color-border)]
-              bg-[var(--color-bg-secondary)] text-[var(--color-text-primary)]
-              focus:outline-none focus:border-[var(--color-accent)] transition-colors" />
-          <p v-if="errors.host" class="text-xs text-[var(--color-danger)] mt-0.5">{{ errors.host }}</p>
-        </div>
-        <div class="w-20">
-          <label class="block text-xs font-medium text-[var(--color-text-secondary)] mb-1">{{ t('connection.port') }}</label>
-          <input v-model.number="form.port" type="number"
-            class="w-full px-3 py-1.5 text-sm rounded-[var(--radius-sm)] border border-[var(--color-border)]
-              bg-[var(--color-bg-secondary)] text-[var(--color-text-primary)]
-              focus:outline-none focus:border-[var(--color-accent)] transition-colors" />
-          <p v-if="errors.port" class="text-xs text-[var(--color-danger)] mt-0.5">{{ errors.port }}</p>
-        </div>
+        <label class="flex-1">{{t('connection.host')}}<span class="field"><input v-model="form.host" placeholder="192.0.2.1"></span><small>{{errors.host}}</small></label>
+        <label class="w-24">{{t('connection.port')}}<span class="field"><input type="number" v-model.number="form.port" min="1" max="65535"></span><small>{{errors.port}}</small></label>
       </div>
-
-      <div>
-        <label class="block text-xs font-medium text-[var(--color-text-secondary)] mb-1">{{ t('connection.username') }}</label>
-        <input v-model="form.username" type="text" placeholder="root"
-          class="w-full px-3 py-1.5 text-sm rounded-[var(--radius-sm)]
-            bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]
-            focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)] transition-colors" />
-        <p v-if="errors.username" class="text-xs text-[var(--color-danger)] mt-0.5">{{ errors.username }}</p>
+      <label>{{t('connection.username')}}<span class="field"><input v-model="form.username" placeholder="root"></span><small>{{errors.username}}</small></label>
+      <div class="modes">
+        <button v-for="m in ['password','private_key']" :key="m" type="button" :aria-pressed="form.authMethod===m" @click="form.authMethod=m"><component :is="m==='password'?Lock:KeyRound"/>{{t(m==='password'?'connection.password':'connection.privateKey')}}</button>
       </div>
-
-      <div>
-        <label class="block text-xs font-medium text-[var(--color-text-secondary)] mb-1.5">{{ t('connection.auth') }}</label>
-        <div class="flex gap-1 bg-[var(--color-bg-secondary)] rounded-[var(--radius-sm)] p-0.5">
-          <button type="button" @click="form.authMethod = 'password'"
-            :class="['flex-1 py-1 text-xs font-medium rounded transition-colors',
-              form.authMethod === 'password' ? 'bg-[var(--color-bg-primary)] text-[var(--color-text-primary)] shadow-[var(--shadow-sm)]' : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]']"
-          >{{ t('connection.password') }}</button>
-          <button type="button" @click="form.authMethod = 'private_key'"
-            :class="['flex-1 py-1 text-xs font-medium rounded transition-colors',
-              form.authMethod === 'private_key' ? 'bg-[var(--color-bg-primary)] text-[var(--color-text-primary)] shadow-[var(--shadow-sm)]' : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]']"
-          >{{ t('connection.privateKey') }}</button>
-        </div>
-      </div>
-
-      <template v-if="form.authMethod === 'password'">
-        <div>
-          <label class="block text-xs font-medium text-[var(--color-text-secondary)] mb-1">{{ t('connection.password') }}</label>
-          <input v-model="form.password" type="password" placeholder="Enter password"
-            class="w-full px-3 py-1.5 text-sm rounded-[var(--radius-sm)] border border-[var(--color-border)]
-              bg-[var(--color-bg-secondary)] text-[var(--color-text-primary)]
-              focus:outline-none focus:border-[var(--color-accent)] transition-colors" />
-          <p v-if="errors.password" class="text-xs text-[var(--color-danger)] mt-0.5">{{ errors.password }}</p>
-        </div>
+      <label v-if="form.authMethod==='password'">{{t('connection.password')}}
+        <span class="field"><input v-model="form.password" :type="reveal?'text':'password'" autocomplete="new-password">
+          <button type="button" :title="t(reveal?'ui.hide':'ui.reveal')" @click="reveal=!reveal"><EyeOff v-if="reveal"/><Eye v-else/></button>
+        </span><small>{{errors.password}}</small>
+      </label>
+      <template v-else>
+        <label>{{t('connection.keyPath')}}<span class="field"><input v-model="form.privateKeyPath" placeholder="/home/user/.ssh/id_ed25519"></span><small>{{errors.privateKeyPath}}</small></label>
+        <label>{{t('connection.passphrase')}}<span class="field"><input v-model="form.passphrase" type="password"></span></label>
       </template>
-
-      <template v-if="form.authMethod === 'private_key'">
-        <div>
-          <label class="block text-xs font-medium text-[var(--color-text-secondary)] mb-1">{{ t('connection.keyPath') }}</label>
-          <input v-model="form.privateKeyPath" type="text" placeholder="~/.ssh/id_rsa"
-            class="w-full px-3 py-1.5 text-sm rounded-[var(--radius-sm)] border border-[var(--color-border)]
-              bg-[var(--color-bg-secondary)] text-[var(--color-text-primary)]
-              focus:outline-none focus:border-[var(--color-accent)] transition-colors" />
-          <p v-if="errors.privateKeyPath" class="text-xs text-[var(--color-danger)] mt-0.5">{{ errors.privateKeyPath }}</p>
-        </div>
-        <div>
-          <label class="block text-xs font-medium text-[var(--color-text-secondary)] mb-1">{{ t('connection.passphrase') }}</label>
-          <input v-model="form.passphrase" type="password" placeholder="Key passphrase"
-            class="w-full px-3 py-1.5 text-sm rounded-[var(--radius-sm)]
-              bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)]
-              focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)] transition-colors" />
-        </div>
-      </template>
-
-      <!-- Keepalive -->
-      <div>
-        <label class="block text-xs font-medium text-[var(--color-text-secondary)] mb-1">{{ t('connection.keepalive') }}</label>
-        <div class="flex items-center gap-1.5">
-          <input v-model.number="form.keepaliveSeconds" type="number" min="0" max="3600" placeholder="0"
-            class="w-16 px-2 py-1 text-xs text-right rounded-lg bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)] font-mono
-              focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)] transition-all" />
-          <span class="text-[10px] text-[var(--color-text-tertiary)]">s (0 = {{ t('connection.keepaliveOff') }})</span>
-        </div>
-      </div>
-
-      <!-- Auto Reconnect -->
-      <div class="pt-3">
-        <label class="flex items-center justify-between cursor-pointer">
-          <span class="text-xs font-medium text-[var(--color-text-secondary)]">{{ t('connection.reconnect') }}</span>
-          <button type="button" role="switch" :aria-checked="form.reconnectEnabled"
-            @click="form.reconnectEnabled = !form.reconnectEnabled"
-            :class="['inline-flex h-4.5 w-8 shrink-0 rounded-full border-2 border-transparent transition-all duration-200', form.reconnectEnabled ? 'bg-[var(--color-accent)]' : 'bg-[var(--color-bg-tertiary)]']">
-            <span :class="['inline-block h-3 w-3 rounded-full bg-white shadow-sm transition-transform duration-200', form.reconnectEnabled ? 'translate-x-4' : 'translate-x-0.5']" />
-          </button>
-        </label>
-        <div v-if="form.reconnectEnabled" class="flex items-center gap-1.5 mt-2">
-          <span class="text-[10px] text-[var(--color-text-tertiary)]">{{ t('connection.reconnectMax') }}</span>
-          <input v-model.number="form.reconnectMaxAttempts" type="number" min="1" max="20"
-            class="w-14 px-2 py-0.5 text-xs text-right rounded bg-[var(--color-bg-tertiary)] text-[var(--color-text-primary)] font-mono
-              focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)] transition-all" />
-        </div>
-        <p v-else class="text-[10px] text-[var(--color-text-tertiary)] mt-1">{{ t('connection.reconnectOff') }}</p>
-      </div>
-
-      <div class="flex justify-between gap-2 pt-2">
-        <button v-if="showDelete && connection?.id" type="button"
-          @click="emit('delete', connection.id)"
-          class="px-4 py-1.5 text-xs font-medium rounded-[var(--radius-sm)]
-            text-[var(--color-danger)] hover:bg-[var(--color-danger)]/10 transition-colors"
-        >{{ t('connection.delete') }}</button>
-        <span v-else />
-        <div class="flex gap-2">
-          <button type="button" @click="emit('close')"
-            class="px-4 py-1.5 text-xs font-medium rounded-[var(--radius-sm)]
-              text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-tertiary)] transition-colors"
-          >{{ t('connection.cancel') }}</button>
-          <button type="submit"
-            class="px-4 py-1.5 text-xs font-medium rounded-[var(--radius-sm)]
-              bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] transition-colors"
-          >{{ t(connection?.id ? 'connection.save' : 'connection.add') }}</button>
-        </div>
-      </div>
+      <details><summary>{{t('ui.advanced')}}</summary>
+        <label>{{t('connection.keepalive')}} (s)<input v-model.number="form.keepaliveSeconds" type="number" min="0" max="3600" placeholder="0"></label>
+        <label>{{t('connection.reconnect')}}<input type="checkbox" v-model="form.reconnectEnabled"></label>
+        <label v-if="form.reconnectEnabled">{{t('connection.reconnectMax')}}<input v-model.number="form.reconnectMaxAttempts" type="number" min="1" max="20" required></label>
+      </details>
+      <footer>
+        <button v-if="showDelete" type="button" class="icon-btn mr-auto" :title="t('connection.delete')" @click="deleting=true"><Trash2/></button>
+        <button type="button" class="btn" :disabled="busy" @click="emit('close')">{{t('connection.cancel')}}</button>
+        <button :disabled="busy" class="btn" :class="{primary:connection}">{{t('connection.save')}}</button>
+        <button v-if="!connection" :disabled="busy" class="btn primary" value="open">{{t('ui.saveConnect')}}</button>
+      </footer>
     </form>
   </Modal>
 </template>
+<style scoped>
+form{display:grid;gap:14px}
+label{display:block;min-width:0;font-weight:500;color:var(--color-text-secondary)}
+.field{margin-top:5px;height:37px}
+small,footer .icon-btn{color:var(--color-danger)}
+.modes{display:flex;gap:4px;background:var(--color-bg-secondary);border-radius:9px;padding:4px}
+.modes button{flex:1;display:flex;justify-content:center;align-items:center;gap:7px;border-radius:6px;height:32px}
+.modes [aria-pressed=true]{color:var(--ink-accent);background:var(--color-bg-primary);box-shadow:var(--shadow-sm)}
+summary{cursor:pointer;color:var(--color-text-secondary)}
+details label,footer{display:flex;align-items:center;justify-content:space-between;margin-top:12px}
+details input[type=number]{background:var(--color-bg-secondary);padding:5px;border-radius:6px;width:74px}
+footer{gap:8px;justify-content:flex-end;border-top:1px solid var(--color-divider);padding-top:16px}
+</style>

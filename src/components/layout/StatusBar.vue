@@ -6,6 +6,7 @@ import { useI18n } from '@/composables/useI18n'
 import { useLogger } from '@/composables/useLogger'
 import { listen } from '@tauri-apps/api/event'
 
+const props=defineProps({view:String})
 const { t } = useI18n()
 const serverStore = useServerStore()
 const settingsStore = useSettingsStore()
@@ -38,7 +39,10 @@ const formattedTime = computed(() => {
 
 const statusText = computed(() => {
   const s = serverStore.activeServer
-  if (!s) return t('status.noServer')
+  if (props.view !== 'server' || !s) {
+    const n = serverStore.servers.filter(server => server.tabs.some(tab=>tab.status==='connected')).length
+    return n ? t('ui.live',{n}) : t('ui.ready')
+  }
   const activeTab = s.tabs.find(t => t.id === s.activeTabId)
   if (activeTab?.status === 'connecting') return t('status.connecting')
   if (activeTab?.status === 'connected') return s.nickname
@@ -49,7 +53,7 @@ const statusText = computed(() => {
 })
 
 const trafficText = computed(() => {
-  if (!settingsStore.showTraffic) return ''
+  if (props.view!=='server' || !settingsStore.showTraffic) return ''
   const srv = serverStore.activeServer
   if (!srv || (!srv.trafficUp && !srv.trafficDown)) return ''
   const parts = []
@@ -58,7 +62,7 @@ const trafficText = computed(() => {
   return parts.join('  ')
 })
 
-const latencyMs = computed(() => serverStore.activeServer?.latency ?? null)
+const latencyMs = computed(() => props.view === 'server' ? serverStore.activeServer?.latency ?? null : null)
 const latencyText = computed(() => {
   if (latencyMs.value === null) return ''
   return t('status.latency', { ms: latencyMs.value })
@@ -72,8 +76,10 @@ const notification = computed(() => {
 
 let completeTimer = null
 let unlistenSftp = null
+let disposed = false
 
 onBeforeUnmount(() => {
+  disposed = true
   clearInterval(clockTimer)
   if (completeTimer) clearTimeout(completeTimer)
   unlistenSftp?.()
@@ -87,28 +93,29 @@ onMounted(async () => {
     const name = (path || '').split('/').pop() || path || '?'
     const arrow = operation === 'upload' ? '↑' : '↓'
 
-    if (total_bytes > 0) {
-      const pct = Math.min(Math.round((bytes_transferred / total_bytes) * 100), 100)
+    clearTimeout(completeTimer)
+    completedMessage.value = null
+    progress.value = null
+    if (e.payload.status === 'failed') return
+    if (e.payload.status === 'completed') {
+      const key = operation === 'upload' ? 'status.uploaded' : 'status.downloaded'
+      completedMessage.value = t(key, { name })
+      completeTimer = setTimeout(() => { completedMessage.value = null }, 5000)
+    } else if (total_bytes > 0) {
+      const pct = Math.min(Math.round(bytes_transferred / total_bytes * 100), 99)
       progress.value = { arrow, name, pct, label: `${arrow} ${name} ${pct}%`, percentage: pct, determinate: true }
-      if (bytes_transferred >= total_bytes) {
-        const key = operation === 'upload' ? 'status.uploaded' : 'status.downloaded'
-        completedMessage.value = t(key, { name })
-        if (completeTimer) clearTimeout(completeTimer)
-        completeTimer = setTimeout(() => {
-          progress.value = null
-          completeTimer = setTimeout(() => { completedMessage.value = null }, 5000)
-        }, 1000)
-      }
     } else {
       progress.value = { arrow, name, pct: 0, label: `${arrow} ${name} ${fmtBytes(bytes_transferred)}`, percentage: 0, determinate: false }
     }
   })
+  if (disposed) unlistenSftp()
 })
 
 const isAccent = computed(() => settingsStore.statusbarStyle === 'accent')
 
 const dotClass = computed(() => {
   const base = 'w-2 h-2 rounded-full shrink-0'
+  if(props.view!=='server') return base+(serverStore.servers.some(s=>s.tabs.some(tab=>tab.status==='connected'))?' bg-[var(--color-success)]':' bg-[var(--color-text-tertiary)]')
   if (isAccent.value) {
     if (serverStore.activeServer?.tabs.some(t => t.id === serverStore.activeServer?.activeTabId && t.status === 'connected')) return `${base} bg-white`
     if (serverStore.activeServer?.tabs.some(t => t.id === serverStore.activeServer?.activeTabId && t.status === 'connecting')) return `${base} bg-white/70 animate-pulse`
@@ -122,7 +129,7 @@ const dotClass = computed(() => {
 })
 
 function getContainerClass() {
-  const base = 'flex items-center justify-between h-7 px-3 select-none text-xs shadow-[0_-1px_3px_rgba(0,0,0,0.04)]'
+  const base = 'border-t border-[var(--color-divider)] flex items-center justify-between h-7 px-4 select-none text-xs shadow-[0_-1px_3px_rgba(0,0,0,0.04)]'
   if (isAccent.value) {
     return `${base} bg-[var(--color-accent)] text-white`
   }

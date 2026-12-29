@@ -1,43 +1,71 @@
-import { ref, onBeforeUnmount, watch } from 'vue'
+import { ref, shallowRef, onBeforeUnmount, watch } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { invoke } from '@/utils/ipc'
+import { attachOutput } from '@/utils/terminalOutput'
 import { getTerminalTheme } from '@/utils/theme'
-import { listen } from '@tauri-apps/api/event'
 import { useSettingsStore } from '@/stores/useSettingsStore'
 import '@xterm/xterm/css/xterm.css'
 
-// Wait for browser layout pass — rAF fires after layout, nextTick does not
-function afterLayout() {
-  return new Promise(resolve => requestAnimationFrame(resolve))
-}
+const encoder = new TextEncoder()
 
-export function useXterm(sessionIdRef, options = {}) {
+export function useXterm(sessionId, options = {}) {
   const {
     writeCmd = 'terminal_write',
     resizeCmd = 'terminal_resize',
-    dataEvent = 'terminal-data',
+    isActive = ref(true),
   } = options
-  const term = ref(null)
-  const fitAddon = new FitAddon()
+  const settings = useSettingsStore()
+  const term = shallowRef(null)
   const containerRef = ref(null)
-  const unlisteners = []
-  const sessionId = ref(sessionIdRef.value)
-  let resizeObserver = null
+  const fitAddon = new FitAddon()
+  let observer
+  let lastSize
 
-  watch(sessionIdRef, (newId) => {
-    sessionId.value = newId
+  function fit() {
+    if (!term.value || !containerRef.value?.clientWidth) return
+    fitAddon.fit()
+    const { cols, rows } = term.value
+    const id = sessionId.value
+    if (!id || !cols || !rows) return
+    const size = `${id}/${cols}/${rows}`
+    if (size === lastSize) return
+    lastSize = size
+    invoke(resizeCmd, { sessionId: id, cols, rows }).catch(() => {
+      if (lastSize === size) lastSize = null
+    })
+  }
+
+  watch([sessionId, term], ([id, terminal], _, cleanup) => {
+    if (!id || !terminal) return
+    // xterm decodes UTF-8 incrementally, including characters split across packets.
+    cleanup(attachOutput(id, bytes => terminal.write(bytes)))
+    fit()
+  }, { flush: 'post' })
+
+  async function refitAndFocus() {
+    await new Promise(resolve => requestAnimationFrame(resolve))
+    fit()
+    if (isActive.value) term.value?.focus()
+  }
+
+  watch(() => [settings.fontFamily,settings.fontSize,settings.cursorStyle,settings.terminalColorPreset], () => {
+    if (!term.value) return
+    term.value.options = {
+      fontFamily: settings.fontFamily,
+      fontSize: settings.fontSize,
+      cursorStyle: settings.cursorStyle,
+      theme: getTerminalTheme(settings.terminalColorPreset),
+    }
+    fit()
   })
 
   async function init() {
     const el = containerRef.value
-    if (!el) return
-
-    const settings = useSettingsStore()
-
-    term.value = new Terminal({
+    if (!el || term.value) return
+    const terminal = new Terminal({
       fontFamily: settings.fontFamily,
       fontSize: settings.fontSize,
       cursorBlink: true,
@@ -46,69 +74,30 @@ export function useXterm(sessionIdRef, options = {}) {
       scrollback: settings.scrollback,
       allowProposedApi: true,
     })
-
-    term.value.loadAddon(fitAddon)
-    term.value.loadAddon(new WebLinksAddon())
-
-    try { term.value.loadAddon(new WebglAddon()) } catch {}
-
-    term.value.open(el)
-
-    // rAF ensures browser has done layout — nextTick is too early (microtask)
-    await afterLayout()
-    fitAddon.fit()
-    term.value.focus()
-
-    term.value.onData(async (data) => {
-      const sid = sessionId.value
-      if (!sid) return
-      try {
-        const encoder = new TextEncoder()
-        await invoke(writeCmd, { sessionId: sid, data: Array.from(encoder.encode(data)) })
-      } catch {}
+    terminal.loadAddon(fitAddon)
+    terminal.loadAddon(new WebLinksAddon())
+    terminal.open(el)
+    try {
+      const webgl = new WebglAddon()
+      webgl.onContextLoss(() => webgl.dispose())
+      terminal.loadAddon(webgl)
+    } catch { /* xterm keeps its default renderer */ }
+    terminal.onData(data => {
+      const id = sessionId.value
+      if (id) invoke(writeCmd, { sessionId: id, data: Array.from(encoder.encode(data)) }).catch(() => {})
     })
-
-    unlisteners.push(await listen(dataEvent, (event) => {
-      if (event.payload.session_id === sessionId.value) {
-        const decoder = new TextDecoder()
-        const text = decoder.decode(new Uint8Array(event.payload.data))
-        term.value?.write(text)
-      }
-    }))
-
-    resizeObserver = new ResizeObserver(() => {
-      fitAddon.fit()
-      if (term.value && sessionId.value && term.value.cols > 0 && term.value.rows > 0) {
-        invoke(resizeCmd, {
-          sessionId: sessionId.value,
-          cols: term.value.cols,
-          rows: term.value.rows,
-        }).catch(() => {})
-      }
-    })
-    resizeObserver.observe(el)
+    term.value = terminal
+    observer = new ResizeObserver(fit)
+    observer.observe(el)
+    await refitAndFocus()
   }
-
-  function fit() { fitAddon.fit() }
-
-  async function refitAndFocus() {
-    await afterLayout()
-    fitAddon.fit()
-    term.value?.focus()
-  }
-
-  function focus() { term.value?.focus() }
-
-  function getSelection() { return term.value?.getSelection() || '' }
 
   function destroy() {
-    unlisteners.forEach(fn => fn?.())
-    resizeObserver?.disconnect()
-    try { term.value?.dispose() } catch {}
+    observer?.disconnect()
+    term.value?.dispose()
     term.value = null
   }
 
   onBeforeUnmount(destroy)
-
-  return { term, containerRef, init, focus, refitAndFocus, getSelection, destroy }
+  return { term, containerRef, init, refitAndFocus, getSelection: () => term.value?.getSelection() || '', destroy }
 }
